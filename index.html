@@ -584,4 +584,491 @@
         const len = src[pos] | (src[pos + 1] << 8);
         const nlen = src[pos + 2] | (src[pos + 3] << 8);
         pos += 4;
-        if ((len ^ n
+        if ((len ^ nlen) !== 0xffff) throw new Error('PNG 存储块校验失败');
+        if (pos + len > src.length) throw new Error('PNG 数据块不完整');
+        ensureOut(len);
+        out.set(src.subarray(pos, pos + len), outPos);
+        outPos += len;
+        pos += len;
+      } else if (btype === 1 || btype === 2) {
+        let litHuff = FIXED_LIT, distHuff = FIXED_DIST;
+        if (btype === 2) {
+          const hlit = readBits(5) + 257;
+          const hdist = readBits(5) + 1;
+          const hclen = readBits(4) + 4;
+          const clLens = new Uint8Array(19);
+          for (let i = 0; i < hclen; i++) clLens[CL_ORDER[i]] = readBits(3);
+          const clHuff = buildHuff(clLens);
+          const lens = new Uint8Array(hlit + hdist);
+          let li = 0;
+          while (li < lens.length) {
+            const s = decodeHuff(clHuff);
+            if (s < 16) {
+              lens[li++] = s;
+            } else if (s === 16) {
+              if (li === 0) throw new Error('PNG 编码表异常');
+              const rep = 3 + readBits(2);
+              const val = lens[li - 1];
+              for (let k = 0; k < rep && li < lens.length; k++) lens[li++] = val;
+            } else if (s === 17) {
+              const rep = 3 + readBits(3);
+              for (let k = 0; k < rep && li < lens.length; k++) lens[li++] = 0;
+            } else if (s === 18) {
+              const rep = 11 + readBits(7);
+              for (let k = 0; k < rep && li < lens.length; k++) lens[li++] = 0;
+            } else {
+              throw new Error('PNG 编码表未知符号');
+            }
+          }
+          litHuff = buildHuff(lens.subarray(0, hlit));
+          distHuff = buildHuff(lens.subarray(hlit, hlit + hdist));
+        }
+        while (true) {
+          const sym = decodeHuff(litHuff);
+          if (sym < 256) {
+            ensureOut(1);
+            out[outPos++] = sym;
+          } else if (sym === 256) {
+            break;
+          } else {
+            const lidx = sym - 257;
+            if (lidx < 0 || lidx >= LEN_BASE.length) throw new Error('PNG 长度码越界');
+            const length = LEN_BASE[lidx] + readBits(LEN_EXTRA[lidx]);
+            const dsym = decodeHuff(distHuff);
+            if (dsym < 0 || dsym >= DIST_BASE.length) throw new Error('PNG 距离码越界');
+            const dist = DIST_BASE[dsym] + readBits(DIST_EXTRA[dsym]);
+            if (dist > outPos) throw new Error('PNG 解压回溯异常');
+            ensureOut(length);
+            for (let k = 0; k < length; k++) {
+              const b = out[outPos - dist];
+              out[outPos++] = b;
+            }
+          }
+        }
+      } else {
+        throw new Error('PNG 未知压缩块类型');
+      }
+    }
+    return out.subarray(0, outPos);
+  }
+
+  function decodePngToVault(pngBytes) {
+    const dv = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
+    let off = 8;
+    let w = 0, h = 0, bitDepth = 0, colorType = 0, interlace = 0;
+    const idatList = [];
+    let directVault = null;
+
+    while (off + 12 <= pngBytes.length) {
+      const len = dv.getUint32(off, false);
+      if (off + 12 + len > pngBytes.length) break;
+      const type = String.fromCharCode(
+        pngBytes[off + 4], pngBytes[off + 5], pngBytes[off + 6], pngBytes[off + 7]
+      );
+      const data = pngBytes.subarray(off + 8, off + 8 + len);
+      if (type === 'IHDR' && len >= 13) {
+        const hdv = new DataView(data.buffer, data.byteOffset, 13);
+        w = hdv.getUint32(0, false);
+        h = hdv.getUint32(4, false);
+        bitDepth = data[8];
+        colorType = data[9];
+        interlace = data[12];
+      } else if (type === 'mvDt' && len >= 68) {
+        if (data[0] === MAGIC[0] && data[1] === MAGIC[1] && data[2] === MAGIC[2] && data[3] === MAGIC[3]) {
+          directVault = data.slice();
+        }
+      } else if (type === 'IDAT') {
+        idatList.push(data);
+      } else if (type === 'IEND') {
+        break;
+      }
+      off += 12 + len;
+    }
+
+    if (directVault) return directVault;
+
+    if (!w || !h || !idatList.length) throw new Error('PNG 结构不完整');
+    if (bitDepth !== 8 || interlace !== 0 || (colorType !== 2 && colorType !== 6)) {
+      throw new Error(`不支持的 PNG 像素格式（位深 ${bitDepth}，类型 ${colorType}）`);
+    }
+
+    const zlib = concatBytes(...idatList);
+    if (zlib.length < 6) throw new Error('PNG 图像数据过短');
+    const cmf = zlib[0], flg = zlib[1];
+    if ((cmf & 0x0f) !== 8 || (((cmf << 8) | flg) % 31) !== 0) {
+      throw new Error('PNG zlib 头部校验失败');
+    }
+    const zStart = (flg & 0x20) ? 6 : 2;
+    const bpp = colorType === 6 ? 4 : 3;
+    const stride = w * bpp;
+    const raw = inflateRaw(zlib.subarray(zStart), h * (1 + stride));
+
+    if (raw.length < h * (1 + stride)) throw new Error('PNG 像素解压长度不足');
+    const recon = new Uint8Array(h * stride);
+    for (let y = 0; y < h; y++) {
+      const inRow = y * (1 + stride);
+      const ft = raw[inRow];
+      const outRow = y * stride;
+      const prevRow = (y - 1) * stride;
+      for (let x = 0; x < stride; x++) {
+        const v = raw[inRow + 1 + x];
+        const a = x >= bpp ? recon[outRow + x - bpp] : 0;
+        const b = y > 0 ? recon[prevRow + x] : 0;
+        const c = (x >= bpp && y > 0) ? recon[prevRow + x - bpp] : 0;
+        if (ft === 0) recon[outRow + x] = v;
+        else if (ft === 1) recon[outRow + x] = (v + a) & 0xff;
+        else if (ft === 2) recon[outRow + x] = (v + b) & 0xff;
+        else if (ft === 3) recon[outRow + x] = (v + ((a + b) >>> 1)) & 0xff;
+        else if (ft === 4) {
+          const p = a + b - c;
+          const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+          const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+          recon[outRow + x] = (v + pr) & 0xff;
+        } else {
+          throw new Error('未知 PNG 滤镜：' + ft);
+        }
+      }
+    }
+
+    let rgb;
+    if (bpp === 3) {
+      rgb = recon;
+    } else {
+      rgb = new Uint8Array(w * h * 3);
+      let ri = 0;
+      for (let i = 0; i < recon.length; i += 4) {
+        rgb[ri++] = recon[i];
+        rgb[ri++] = recon[i + 1];
+        rgb[ri++] = recon[i + 2];
+      }
+    }
+
+    if (rgb.length < 68 || rgb[0] !== MAGIC[0] || rgb[1] !== MAGIC[1] || rgb[2] !== MAGIC[2] || rgb[3] !== MAGIC[3]) {
+      throw new Error('未识别到密图标记！可能是发送时未走「文件 → 相册」，或图片已被压缩修改。');
+    }
+    const cipherLen = new DataView(rgb.buffer, rgb.byteOffset + 64, 4).getUint32(0, false);
+    if (68 + cipherLen > rgb.length) throw new Error('密图数据不完整，可能被裁剪或压缩过。');
+    return rgb.subarray(0, 68 + cipherLen);
+  }
+
+  function readFileAsBytes(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(new Uint8Array(fr.result));
+      fr.onerror = () => {
+        if (file.arrayBuffer) {
+          file.arrayBuffer().then(buf => resolve(new Uint8Array(buf))).catch(() => reject(new Error('无法读取该文件')));
+        } else {
+          reject(new Error('无法读取该文件'));
+        }
+      };
+      fr.readAsArrayBuffer(file);
+    });
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = () => reject(new Error('读取图片失败'));
+      fr.readAsDataURL(file);
+    });
+  }
+
+  async function readSnowImageFile(file) {
+    const bytes = await readFileAsBytes(file);
+    if (!bytes || bytes.length < 8) {
+      throw new Error('读取到空文件（0 字节），可能是 QQ 限制了当前目录读取，请换个位置或改用“方式二：分段纯文字”。');
+    }
+    const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47 &&
+                  bytes[4] === 0x0D && bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A;
+    if (isPng) return decodePngToVault(bytes);
+    if (bytes[0] === 0xFF && bytes[1] === 0xD8) {
+      throw new Error('读到的实际是 JPG 格式（非无损 PNG），图片已被有损压缩破坏。');
+    }
+    const hex = Array.from(bytes.subarray(0, 4)).map(b => b.toString(16).padStart(2, '0')).join(' ');
+    throw new Error(`不是有效的 PNG 雪花密图（文件头：${hex}）`);
+  }
+
+  // ==================== 图片压缩（加密用，改用 FileReader 兼容 QQ） ====================
+  async function processImage(file, preset) {
+    if (preset === 'raw') {
+      const bytes = await readFileAsBytes(file);
+      return { name: file.name || 'image.jpg', type: file.type || 'image/jpeg', bytes };
+    }
+    const dataUrl = await readFileAsDataUrl(file);
+    return new Promise((resolve, reject) => {
+      const maxSide = preset === 'tiny' ? 720 : 1280;
+      const quality = preset === 'tiny' ? 0.58 : 0.78;
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          if (w > maxSide || h > maxSide) {
+            const r = Math.min(maxSide / w, maxSide / h);
+            w = Math.round(w * r);
+            h = Math.round(h * r);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+          const jpgUrl = canvas.toDataURL('image/jpeg', quality);
+          const b64 = jpgUrl.split(',')[1];
+          resolve({
+            name: (file.name || 'photo').replace(/\.[^.]+$/, '') + '.jpg',
+            type: 'image/jpeg',
+            bytes: b64ToBytes(b64)
+          });
+        } catch (e) {
+          readFileAsBytes(file).then(bytes => resolve({
+            name: file.name || 'image.jpg', type: file.type || 'image/jpeg', bytes
+          })).catch(reject);
+        }
+      };
+      img.onerror = () => {
+        readFileAsBytes(file).then(bytes => resolve({
+          name: file.name || 'image.jpg', type: file.type || 'image/jpeg', bytes
+        })).catch(reject);
+      };
+      img.src = dataUrl;
+    });
+  }
+
+  // ==================== 剪贴板复制 ====================
+  async function copyTextSafe(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (e) {}
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  // ==================== 加密流程 ====================
+  window.onEncFilesPicked = function(input) {
+    const files = Array.from(input.files || []);
+    const box = document.getElementById('encFileList');
+    if (!files.length) { box.textContent = '未选择图片'; return; }
+    const total = files.reduce((s, f) => s + f.size, 0);
+    box.textContent = `已选 ${files.length} 张图片（原始总计 ${formatSize(total)}）`;
+  };
+
+  window.doEncrypt = async function() {
+    const files = Array.from(document.getElementById('encFiles').files || []);
+    const pw = document.getElementById('encPw').value;
+    const note = document.getElementById('encNote').value.trim();
+    const preset = document.getElementById('encQuality').value;
+
+    if (!files.length) return setStatus('encStatus', 'err', '请先选择至少一张图片。');
+    if (!pw) return setStatus('encStatus', 'err', '请先设置加密密码。');
+
+    const btn = document.getElementById('btnEncrypt');
+    btn.disabled = true;
+    document.getElementById('encOutput').classList.add('hidden');
+    setStatus('encStatus', 'info', '正在手机本地压缩并加密，请稍候...');
+    await new Promise(r => setTimeout(r, 40));
+
+    try {
+      const processed = [];
+      for (const f of files) processed.push(await processImage(f, preset));
+
+      const meta = {
+        v: 1,
+        note,
+        time: new Date().toLocaleString(),
+        files: processed.map(p => ({ name: p.name, type: p.type, size: p.bytes.length }))
+      };
+      const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+      let total = 4 + metaBytes.length;
+      for (const p of processed) total += p.bytes.length;
+
+      const packed = new Uint8Array(total);
+      new DataView(packed.buffer).setUint32(0, metaBytes.length, false);
+      packed.set(metaBytes, 4);
+      let pos = 4 + metaBytes.length;
+      for (const p of processed) { packed.set(p.bytes, pos); pos += p.bytes.length; }
+
+      const salt = randomBytes(16);
+      const nonce = randomBytes(12);
+      const { encKey, macKey } = deriveKeys(pw, salt, PBKDF2_ITERS);
+      const cipher = chacha20(encKey, nonce, packed);
+      const mac = hmacSha256(macKey, concatBytes(salt, nonce, cipher));
+
+      const rawVault = new Uint8Array(68 + cipher.length);
+      rawVault.set(MAGIC, 0);
+      rawVault.set(salt, 4);
+      rawVault.set(nonce, 20);
+      rawVault.set(mac, 32);
+      new DataView(rawVault.buffer).setUint32(64, cipher.length, false);
+      rawVault.set(cipher, 68);
+
+      const snow = packBytesToPng(rawVault);
+      document.getElementById('snowImg').src = snow.dataUrl;
+      document.getElementById('snowMeta').textContent = `雪花密图尺寸 ${snow.w}×${snow.h} · 密文大小 ${formatSize(rawVault.length)}`;
+
+      const b64 = bytesToB64(rawVault);
+      const count = Math.ceil(b64.length / CHUNK_SIZE);
+      const grid = document.getElementById('chunkGrid');
+      grid.innerHTML = '';
+      document.getElementById('chunkHint').textContent =
+        count <= 1
+          ? '体积很小，仅需 1 段文字即可直接发 QQ：'
+          : `共 ${count} 段文字（约 ${b64.length} 字）。如果段数太多，建议上方改选“超小体积”重新生成：`;
+
+      for (let i = 0; i < count; i++) {
+        const chunkText = `[MV:${i + 1}/${count}]${b64.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE)}[/MV]`;
+        const cbtn = document.createElement('button');
+        cbtn.className = 'chunk-btn';
+        cbtn.textContent = count === 1 ? '📋 一键复制密文' : `📋 复制第 ${i + 1}/${count} 段`;
+        cbtn.onclick = async () => {
+          const ok = await copyTextSafe(chunkText);
+          if (ok) {
+            cbtn.classList.add('copied');
+            cbtn.textContent = count === 1 ? '✓ 已复制，去 QQ 粘贴' : `✓ 已复制第 ${i + 1}/${count} 段`;
+          } else {
+            setStatus('encStatus', 'err', '复制失败，请重试或改用上方雪花密图。');
+          }
+        };
+        grid.appendChild(cbtn);
+      }
+
+      document.getElementById('encOutput').classList.remove('hidden');
+      setStatus('encStatus', 'ok', '加密完成！下方任选“雪花密图”或“分段文字”发给对方即可。');
+    } catch (err) {
+      setStatus('encStatus', 'err', '加密失败：' + (err.message || err));
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  // ==================== 解密流程 ====================
+  window.onDecImgPicked = function(input) {
+    pickedSnowFile = input.files && input.files[0] ? input.files[0] : null;
+    document.getElementById('decImgInfo').textContent = pickedSnowFile
+      ? `已选密图：${pickedSnowFile.name}（${formatSize(pickedSnowFile.size)}）`
+      : '未选择雪花密图';
+  };
+
+  function parseTextChunks(text) {
+    const re = /\[MV:(\d+)\/(\d+)\]([A-Za-z0-9+/=\s]+?)\[\/MV\]/g;
+    const parts = {};
+    let expectedTotal = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const idx = parseInt(m[1], 10);
+      const tot = parseInt(m[2], 10);
+      if (!expectedTotal) expectedTotal = tot;
+      parts[idx] = m[3].replace(/\s+/g, '');
+    }
+    if (!expectedTotal) throw new Error('未检测到有效密文，请确认完整复制了 [MV:...] 到 [/MV] 的内容。');
+    const missing = [];
+    let fullB64 = '';
+    for (let i = 1; i <= expectedTotal; i++) {
+      if (!parts[i]) missing.push(i);
+      else fullB64 += parts[i];
+    }
+    if (missing.length) throw new Error(`还缺少第 ${missing.join('、')} 段密文（共 ${expectedTotal} 段），请补全后再解密。`);
+    return b64ToBytes(fullB64);
+  }
+
+  window.clearDecrypted = function() {
+    document.getElementById('decGallery').innerHTML = '';
+    document.getElementById('decNote').textContent = '';
+    document.getElementById('decNote').classList.add('hidden');
+    document.getElementById('decResult').classList.add('hidden');
+    document.getElementById('decPw').value = '';
+    setStatus('decStatus', 'info', '已清空屏幕上的解密图片。');
+  };
+
+  window.doDecrypt = async function() {
+    const pw = document.getElementById('decPw').value;
+    if (!pw) return setStatus('decStatus', 'err', '请输入解密密码。');
+    if (decMode === 'img' && !pickedSnowFile) return setStatus('decStatus', 'err', '请先选择收到的雪花密图。');
+    if (decMode === 'txt' && !document.getElementById('decTxtInput').value.trim()) {
+      return setStatus('decStatus', 'err', '请先粘贴收到的文字密文。');
+    }
+
+    const btn = document.getElementById('btnDecrypt');
+    btn.disabled = true;
+    setStatus('decStatus', 'info', '正在直读底层数据并验证密码...');
+    await new Promise(r => setTimeout(r, 40));
+
+    try {
+      const raw = decMode === 'img'
+        ? await readSnowImageFile(pickedSnowFile)
+        : parseTextChunks(document.getElementById('decTxtInput').value);
+
+      if (raw.length < 68 || raw[0] !== MAGIC[0] || raw[1] !== MAGIC[1] || raw[2] !== MAGIC[2] || raw[3] !== MAGIC[3]) {
+        throw new Error('数据格式不正确或已损坏。');
+      }
+
+      const salt = raw.subarray(4, 20);
+      const nonce = raw.subarray(20, 32);
+      const mac = raw.subarray(32, 64);
+      const cipherLen = new DataView(raw.buffer, raw.byteOffset + 64, 4).getUint32(0, false);
+      if (68 + cipherLen > raw.length) throw new Error('密文数据被截断，不完整。');
+      const cipher = raw.subarray(68, 68 + cipherLen);
+
+      const { encKey, macKey } = deriveKeys(pw, salt, PBKDF2_ITERS);
+      const expectedMac = hmacSha256(macKey, concatBytes(salt, nonce, cipher));
+      if (!equalBytes(mac, expectedMac)) {
+        throw new Error('密码错误，或密文已被修改/损坏。');
+      }
+
+      const packed = chacha20(encKey, nonce, cipher);
+      const metaLen = new DataView(packed.buffer, packed.byteOffset, 4).getUint32(0, false);
+      const meta = JSON.parse(new TextDecoder().decode(packed.subarray(4, 4 + metaLen)));
+
+      const noteEl = document.getElementById('decNote');
+      if (meta.note) {
+        noteEl.textContent = '附言：' + meta.note + (meta.time ? `\n时间：${meta.time}` : '');
+        noteEl.classList.remove('hidden');
+      } else {
+        noteEl.classList.add('hidden');
+      }
+
+      const gallery = document.getElementById('decGallery');
+      gallery.innerHTML = '';
+      let pos = 4 + metaLen;
+      for (const f of meta.files) {
+        const imgBytes = packed.slice(pos, pos + f.size);
+        pos += f.size;
+        const mime = f.type || 'image/jpeg';
+        const dataUrl = `data:${mime};base64,${bytesToB64(imgBytes)}`;
+
+        const card = document.createElement('div');
+        card.className = 'img-item';
+        const img = document.createElement('img');
+        img.src = dataUrl;
+        img.alt = f.name;
+        const info = document.createElement('div');
+        info.className = 'img-meta';
+        info.textContent = `${f.name}（${formatSize(f.size)}）· 长按图片可保存`;
+        card.appendChild(img);
+        card.appendChild(info);
+        gallery.appendChild(card);
+      }
+
+      document.getElementById('decResult').classList.remove('hidden');
+      setStatus('decStatus', 'ok', `解密成功！共 ${meta.files.length} 张图片，长按图片即可保存。`);
+    } catch (err) {
+      setStatus('decStatus', 'err', '解密失败：' + (err.message || err));
+    } finally {
+      btn.disabled = false;
+    }
+  };
+})();
+</script>
+</body>
+</html>
